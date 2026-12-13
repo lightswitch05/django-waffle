@@ -393,6 +393,7 @@ class AbstractUserFlag(AbstractBaseFlag):
             (user_keys, '_prefetched_user_ids', 'users'),
             (group_keys, '_prefetched_group_ids', 'groups'),
         ]:
+            missing = []
             for flag, key in zip(flags, keys):
                 if key in cached:
                     val = cached[key]
@@ -400,12 +401,33 @@ class AbstractUserFlag(AbstractBaseFlag):
                 elif flag.everyone is None:
                     # everyone True/False short-circuits is_active before the
                     # membership check, so only warm flags where it's unset.
-                    ids = set(getattr(flag, relation).all().values_list('pk', flat=True))
+                    missing.append((flag, key))
+            if missing:
+                fetched = cls._fetch_relation_ids(relation, [flag for flag, _ in missing])
+                for flag, key in missing:
+                    ids = fetched.get(flag.pk, set())
                     result.setdefault(flag.name, {})[attr] = ids
                     to_cache[key] = ids if ids else CACHE_EMPTY
         if to_cache:
             cache.set_many(to_cache)
         return result
+
+    @classmethod
+    def _fetch_relation_ids(cls, relation: str, flags: list) -> dict[Any, set]:
+        """Fetch related ids for many flags in one query on the M2M through table."""
+        field = cls._meta.get_field(relation)
+        through = field.remote_field.through
+        source = through._meta.get_field(field.m2m_field_name()).attname
+        target = through._meta.get_field(field.m2m_reverse_field_name()).attname
+        rows = (
+            through.objects.using(router.db_for_read(through, instance=flags[0]))
+            .filter(**{f'{source}__in': [f.pk for f in flags]})
+            .values_list(source, target)
+        )
+        ids: dict[Any, set] = {}
+        for flag_pk, related_pk in rows:
+            ids.setdefault(flag_pk, set()).add(related_pk)
+        return ids
 
     def _get_user_ids(self) -> set[Any]:
         if self._prefetched_user_ids is not None:
